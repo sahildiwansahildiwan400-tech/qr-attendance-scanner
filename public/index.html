@@ -1295,6 +1295,8 @@
         if (badge) {
           if (data.storageMode === 'redis') {
             badge.textContent = '☁ Cloud DB';
+          } else if (data.storageMode === 'blob') {
+            badge.textContent = '☁ Cloud Saved';
           } else if (data.storageMode === 'google-sheet') {
             badge.textContent = '📊 Google Sheet Live';
           } else if (data.storageMode === 'tmp') {
