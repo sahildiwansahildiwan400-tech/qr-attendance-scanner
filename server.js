@@ -16,6 +16,17 @@ const CSV_FILE = path.join(DATA_DIR, 'attendance.csv');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
+// Optional Vercel Blob private store (auto-linked via BLOB_STORE_ID / BLOB_READ_WRITE_TOKEN)
+let blobSdk = null;
+const HAS_BLOB = Boolean(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
+if (HAS_BLOB) {
+  try {
+    blobSdk = require('@vercel/blob');
+  } catch (err) {
+    console.warn('Vercel Blob initialization skipped:', err.message);
+  }
+}
+
 // Optional Upstash Redis for permanent storage on Vercel
 let redisClient = null;
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
@@ -62,11 +73,68 @@ function getActiveGoogleSheetUrl(settings) {
   return candidate && isSafeHttpUrl(candidate) ? candidate : '';
 }
 
+const BLOB_RECORDS_PREFIX = 'records/';
+const BLOB_SETTINGS_PATH = 'config/settings.json';
+
 function getStorageMode(settings) {
   if (redisClient) return 'redis';
+  if (blobSdk) return 'blob';
   if (getActiveGoogleSheetUrl(settings)) return 'google-sheet';
   if (IS_VERCEL) return 'tmp';
   return 'local-file';
+}
+
+async function blobReadJson(pathname) {
+  const result = await blobSdk.get(pathname, { access: 'private', useCache: false });
+  if (!result || result.statusCode !== 200 || !result.stream) return null;
+  const text = await new Response(result.stream).text();
+  return JSON.parse(text);
+}
+
+async function blobWriteJson(pathname, data) {
+  await blobSdk.put(pathname, JSON.stringify(data), {
+    access: 'private',
+    contentType: 'application/json',
+    addRandomSuffix: false,
+    allowOverwrite: true
+  });
+}
+
+async function blobListAllRecordPathnames() {
+  const pathnames = [];
+  let cursor = undefined;
+  do {
+    const page = await blobSdk.list({
+      prefix: BLOB_RECORDS_PREFIX,
+      limit: 1000,
+      cursor
+    });
+    for (const item of page.blobs || []) {
+      if (item.pathname && item.pathname.endsWith('.json')) {
+        pathnames.push(item.pathname);
+      }
+    }
+    cursor = page.hasMore ? page.cursor : undefined;
+  } while (cursor);
+  return pathnames;
+}
+
+async function blobGetAllRecords() {
+  const pathnames = await blobListAllRecordPathnames();
+  if (pathnames.length === 0) return [];
+  const items = await Promise.all(
+    pathnames.map(async p => {
+      try {
+        return await blobReadJson(p);
+      } catch (err) {
+        console.warn('Blob read skip:', p, err.message);
+        return null;
+      }
+    })
+  );
+  return items
+    .filter(r => r && r.id && r.name)
+    .sort((a, b) => String(a.isoTime || '').localeCompare(String(b.isoTime || '')));
 }
 
 async function sheetGetRecords(sheetUrl) {
@@ -189,6 +257,14 @@ async function getRecords(settingsOverride) {
       return [];
     }
   }
+  if (blobSdk) {
+    try {
+      return await blobGetAllRecords();
+    } catch (err) {
+      console.error('Blob read records error:', err.message);
+      return [];
+    }
+  }
   const settings = settingsOverride || await getSettings();
   const sheetUrl = getActiveGoogleSheetUrl(settings);
   if (sheetUrl) {
@@ -229,6 +305,12 @@ async function getSettings() {
     } catch (err) {
       console.error('Redis read settings error:', err.message);
     }
+  } else if (blobSdk) {
+    try {
+      rawSettings = await blobReadJson(BLOB_SETTINGS_PATH);
+    } catch (err) {
+      rawSettings = null;
+    }
   } else {
     ensureLocalStorage();
     try {
@@ -250,6 +332,10 @@ async function getSettings() {
 async function saveSettings(settings) {
   if (redisClient) {
     await redisClient.set(REDIS_SETTINGS_KEY, settings);
+    return;
+  }
+  if (blobSdk) {
+    await blobWriteJson(BLOB_SETTINGS_PATH, settings);
     return;
   }
   ensureLocalStorage();
@@ -627,15 +713,20 @@ app.post('/api/attendance', async (req, res) => {
       eventName: settings.eventName,
       ...record
     });
-    if (!sheetSync.sent && !redisClient && IS_VERCEL) {
+    if (!sheetSync.sent && !redisClient && !blobSdk && IS_VERCEL) {
       return res.status(502).json({
         error: 'Google Sheet mein save nahi ho paya. Kripya Web App URL aur permission (Anyone) check karein.'
       });
     }
   }
 
-  // Save in Redis or local file as well (skip ephemeral /tmp write failure if Sheet succeeded)
-  if (redisClient || !sheetUrl) {
+  // Persist atomically in Vercel Blob, Redis, or local file
+  if (redisClient) {
+    records.push(record);
+    await saveRecords(records);
+  } else if (blobSdk) {
+    await blobWriteJson(`${BLOB_RECORDS_PREFIX}${record.id}.json`, record);
+  } else if (!sheetUrl) {
     records.push(record);
     await saveRecords(records);
   }
@@ -643,7 +734,7 @@ app.post('/api/attendance', async (req, res) => {
   res.status(201).json({
     ok: true,
     record,
-    srNo: sheetSync?.data?.srNo || (records.length + (sheetUrl && !redisClient ? 1 : 0)),
+    srNo: sheetSync?.data?.srNo || (records.length + 1),
     sheetSync
   });
 });
@@ -680,7 +771,11 @@ app.put('/api/attendance/:id', async (req, res) => {
       status: records[idx].status
     });
   }
-  if (redisClient || !sheetUrl) {
+  if (redisClient) {
+    await saveRecords(records);
+  } else if (blobSdk) {
+    await blobWriteJson(`${BLOB_RECORDS_PREFIX}${id}.json`, records[idx]);
+  } else if (!sheetUrl) {
     await saveRecords(records);
   }
   res.json({ ok: true, record: records[idx] });
@@ -692,9 +787,13 @@ app.delete('/api/attendance/:id', async (req, res) => {
   const sheetUrl = getActiveGoogleSheetUrl(settings);
   if (sheetUrl) {
     const sheetRes = await sheetPostAction(sheetUrl, { action: 'delete', id });
-    if (!sheetRes.sent && !redisClient) {
+    if (!sheetRes.sent && !redisClient && !blobSdk) {
       return res.status(502).json({ error: 'Could not delete row from Google Sheet.' });
     }
+  }
+  if (blobSdk) {
+    await blobSdk.del(`${BLOB_RECORDS_PREFIX}${id}.json`);
+    return res.json({ ok: true, deletedId: id });
   }
   const records = await getRecords(settings);
   if (redisClient || !sheetUrl) {
@@ -717,6 +816,13 @@ app.delete('/api/attendance', async (req, res) => {
   const sheetUrl = getActiveGoogleSheetUrl(settings);
   if (sheetUrl) {
     await sheetPostAction(sheetUrl, { action: 'clear' });
+  }
+  if (blobSdk) {
+    const pathnames = await blobListAllRecordPathnames();
+    if (pathnames.length > 0) {
+      await blobSdk.del(pathnames);
+    }
+    return res.json({ ok: true, remaining: 0 });
   }
   if (redisClient || !sheetUrl) {
     await saveRecords([]);
