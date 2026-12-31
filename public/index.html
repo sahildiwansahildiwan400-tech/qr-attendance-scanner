@@ -1154,11 +1154,15 @@
           <ol class="steps-list">
             <li><a href="https://sheets.google.com" target="_blank" rel="noopener">sheets.google.com</a> par ek nayi Google Sheet banayein.</li>
             <li>Menu se <strong>Extensions → Apps Script</strong> kholein.</li>
-            <li>Is project folder ki <code>google-sheets-script.js</code> file ka code wahan paste karke Save karein.</li>
+            <li>Purana code delete karke neeche button se script copy karke paste karein aur <strong>Save (Ctrl+S)</strong> karein.</li>
             <li><strong>Deploy → New deployment → Web app</strong> choose karein.</li>
             <li><strong>Execute as: Me</strong> aur <strong>Who has access: Anyone</strong> set karein.</li>
-            <li>Jo URL mile, use left side ke <strong>Google Sheets Web App URL</strong> box mein paste karke Save karein!</li>
+            <li>Permission Allow karein, <strong>Web App URL</strong> copy karein aur left box mein paste karke Save karein (ya chat mein bhej dein)!</li>
           </ol>
+
+          <button type="button" class="btn btn-excel" id="copyScriptBtn" style="width:100%;margin-top:8px;">
+            📋 Copy Google Apps Script Code (1-Click)
+          </button>
 
           <div class="banner info" style="margin-top:18px;">
             <strong>Auto Saved Local Files:</strong><br>
@@ -1291,8 +1295,10 @@
         if (badge) {
           if (data.storageMode === 'redis') {
             badge.textContent = '☁ Cloud DB';
+          } else if (data.storageMode === 'google-sheet') {
+            badge.textContent = '📊 Google Sheet Live';
           } else if (data.storageMode === 'tmp') {
-            badge.textContent = data.settings?.googleSheetUrl ? '📄 Sheet Sync' : '⚠ Temp Storage';
+            badge.textContent = '⚠ Temp Storage';
           } else {
             badge.textContent = '💾 Local File';
           }
@@ -1724,10 +1730,25 @@
       loadInfo();
     });
 
+    // Copy Apps Script code
+    const copyScriptBtn = document.getElementById('copyScriptBtn');
+    if (copyScriptBtn) {
+      copyScriptBtn.addEventListener('click', async () => {
+        try {
+          const res = await fetch('/api/apps-script');
+          const code = await res.text();
+          await navigator.clipboard.writeText(code);
+          showToast('Apps Script copied! Ab Google Sheet -> Extensions -> Apps Script mein paste karein.');
+        } catch {
+          showToast('Copy fail hua — google-sheets-script.js file se copy karein.');
+        }
+      });
+    }
+
     // Boot
     loadInfo();
     loadAttendance();
-    setInterval(loadAttendance, 2500);
+    setInterval(loadAttendance, 4000);
   </script>
 </body>
 </html>
