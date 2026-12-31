@@ -163,6 +163,25 @@
       font-weight: 600;
     }
 
+    .chip.chip-other {
+      border-style: dashed;
+      border-color: var(--brand);
+      color: var(--brand-dark);
+      background: #f0fdf4;
+      font-weight: 600;
+    }
+
+    .custom-domain-box {
+      background: #f0fdf4;
+      border: 1.5px dashed #10b981;
+      border-radius: 12px;
+      padding: 12px 13px;
+    }
+
+    .custom-domain-box input[type="text"] {
+      background: #ffffff;
+    }
+
     .btn-submit {
       width: 100%;
       min-height: 52px;
@@ -359,15 +378,15 @@
             <div class="chips" id="domainChips"></div>
           </div>
 
-          <div class="field hidden" id="customDomainField">
-            <label for="customDomainInput">Apna Domain Likhein <span class="req">*</span></label>
+          <div class="field hidden custom-domain-box" id="customDomainField">
+            <label for="customDomainInput">✍️ Apna Domain Khud Likhein <span class="req">*</span></label>
             <input
               type="text"
               id="customDomainInput"
-              placeholder="e.g. Video Editing, Civil Engg, Accounts..."
+              placeholder="e.g. Video Editing, Civil Engg, Tally, Accounts..."
               maxlength="80"
             >
-            <div class="hint">List mein apna domain na ho to yahan type karein.</div>
+            <div class="hint">List mein aapka domain na ho to yahan apna domain likh kar submit karein.</div>
           </div>
 
           <button type="submit" class="btn-submit" id="submitBtn">
@@ -494,12 +513,12 @@
 
       const otherOpt = document.createElement('option');
       otherOpt.value = OTHER_VALUE;
-      otherOpt.textContent = 'Other / Apna Domain Likhein...';
+      otherOpt.textContent = '✍️ Other (Apna Domain Khud Likhein...)';
       domainSelectEl.appendChild(otherOpt);
 
-      // Quick tap chips (first 5 + Other)
+      // Quick tap chips (first 6 + prominent Other)
       domainChipsEl.innerHTML = '';
-      const quickList = domains.slice(0, 5);
+      const quickList = domains.slice(0, 6);
       quickList.forEach(domain => {
         const chip = document.createElement('button');
         chip.type = 'button';
@@ -515,9 +534,9 @@
 
       const otherChip = document.createElement('button');
       otherChip.type = 'button';
-      otherChip.className = 'chip';
+      otherChip.className = 'chip chip-other';
       otherChip.dataset.value = OTHER_VALUE;
-      otherChip.textContent = '+ Other';
+      otherChip.textContent = '✍️ Other (Khud Likhein)';
       otherChip.addEventListener('click', () => {
         domainSelectEl.value = OTHER_VALUE;
         handleDomainChange();
@@ -533,6 +552,7 @@
         eventTitleEl.textContent = title;
         document.title = title + ' - Mark Attendance';
         const domains = data.settings?.domains || [
+          'Data Analysis',
           'Web Development',
           'App Development',
           'AI / ML / Data Science',
@@ -543,6 +563,7 @@
         populateDomains(domains);
       } catch {
         populateDomains([
+          'Data Analysis',
           'Web Development',
           'App Development',
           'AI / ML / Data Science',
