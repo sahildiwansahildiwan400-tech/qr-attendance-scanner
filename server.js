@@ -50,15 +50,72 @@ const DEFAULT_DOMAINS = [
 const DEFAULT_SETTINGS = {
   eventName: 'Attendance Sheet',
   customUrl: '',
-  googleSheetUrl: process.env.GOOGLE_SHEET_URL || '',
+  googleSheetUrl: (process.env.GOOGLE_SHEET_URL || '').trim(),
   allowDuplicates: false,
   domains: DEFAULT_DOMAINS
 };
 
-function getStorageMode() {
+function getActiveGoogleSheetUrl(settings) {
+  const envUrl = (process.env.GOOGLE_SHEET_URL || '').trim();
+  const cfgUrl = (settings && settings.googleSheetUrl ? settings.googleSheetUrl : '').trim();
+  const candidate = envUrl || cfgUrl;
+  return candidate && isSafeHttpUrl(candidate) ? candidate : '';
+}
+
+function getStorageMode(settings) {
   if (redisClient) return 'redis';
+  if (getActiveGoogleSheetUrl(settings)) return 'google-sheet';
   if (IS_VERCEL) return 'tmp';
   return 'local-file';
+}
+
+async function sheetGetRecords(sheetUrl) {
+  const sep = sheetUrl.includes('?') ? '&' : '?';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const res = await fetch(`${sheetUrl}${sep}action=list`, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      cache: 'no-store'
+    });
+    const text = await res.text();
+    const data = JSON.parse(text);
+    if (data && Array.isArray(data.records)) {
+      return { ok: true, records: data.records };
+    }
+    return { ok: false, error: data?.error || 'Google Sheet did not return records array' };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sheetPostAction(sheetUrl, payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const res = await fetch(sheetUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    const text = await res.text();
+    try {
+      const data = JSON.parse(text);
+      return { sent: res.ok && data.ok !== false, data, status: res.status };
+    } catch {
+      return { sent: res.ok, status: res.status };
+    }
+  } catch (err) {
+    return { sent: false, error: err.message };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function ensureLocalStorage() {
@@ -117,7 +174,7 @@ function syncLocalCsv(records) {
   }
 }
 
-async function getRecords() {
+async function getRecords(settingsOverride) {
   if (redisClient) {
     try {
       const data = await redisClient.get(REDIS_RECORDS_KEY);
@@ -131,6 +188,15 @@ async function getRecords() {
       console.error('Redis read records error:', err.message);
       return [];
     }
+  }
+  const settings = settingsOverride || await getSettings();
+  const sheetUrl = getActiveGoogleSheetUrl(settings);
+  if (sheetUrl) {
+    const result = await sheetGetRecords(sheetUrl);
+    if (result.ok) {
+      return result.records;
+    }
+    console.warn('Google Sheet read fallback:', result.error);
   }
   ensureLocalStorage();
   try {
@@ -334,8 +400,19 @@ app.use((req, res, next) => {
 app.use(express.static(PUBLIC_DIR));
 
 // Clean routes
-app.get('/health', (req, res) => {
-  res.json({ ok: true, storageMode: getStorageMode(), isVercel: IS_VERCEL });
+app.get('/health', async (req, res) => {
+  const settings = await getSettings();
+  res.json({ ok: true, storageMode: getStorageMode(settings), isVercel: IS_VERCEL });
+});
+
+app.get('/api/apps-script', (req, res) => {
+  try {
+    const code = fs.readFileSync(path.join(__dirname, 'google-sheets-script.js'), 'utf8');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(code);
+  } catch (err) {
+    res.status(500).send('// Could not load google-sheets-script.js');
+  }
 });
 
 app.get('/attend', (req, res) => {
@@ -360,7 +437,7 @@ app.get('/api/info', async (req, res) => {
     baseUrl,
     scanUrl,
     mode,
-    storageMode: getStorageMode(),
+    storageMode: getStorageMode(settings),
     isVercel: IS_VERCEL,
     settings
   });
@@ -408,7 +485,7 @@ app.post('/api/settings', async (req, res) => {
     baseUrl,
     scanUrl: `${baseUrl}/attend`,
     mode,
-    storageMode: getStorageMode()
+    storageMode: getStorageMode(next)
   });
 });
 
@@ -461,7 +538,8 @@ app.get('/api/qr.svg', async (req, res) => {
 
 // Attendance CRUD
 app.get('/api/attendance', async (req, res) => {
-  const allRecords = await getRecords();
+  const settings = await getSettings();
+  const allRecords = await getRecords(settings);
   const stats = computeStats(allRecords);
 
   const search = String(req.query.search || '').trim().toLowerCase();
@@ -485,7 +563,7 @@ app.get('/api/attendance', async (req, res) => {
   res.json({
     records: filtered,
     stats,
-    storageMode: getStorageMode(),
+    storageMode: getStorageMode(settings),
     updatedAt: new Date().toISOString()
   });
 });
@@ -511,7 +589,8 @@ app.post('/api/attendance', async (req, res) => {
   }
 
   const settings = await getSettings();
-  const records = await getRecords();
+  const sheetUrl = getActiveGoogleSheetUrl(settings);
+  const records = await getRecords(settings);
   const { date, time, isoTime } = getDateParts();
 
   if (!settings.allowDuplicates && source === 'QR Scan') {
@@ -541,25 +620,39 @@ app.post('/api/attendance', async (req, res) => {
     isoTime
   };
 
-  records.push(record);
-  await saveRecords(records);
-
   let sheetSync = { sent: false };
-  if (settings.googleSheetUrl) {
-    sheetSync = await forwardToGoogleSheet(settings.googleSheetUrl, record, settings.eventName);
+  if (sheetUrl) {
+    sheetSync = await sheetPostAction(sheetUrl, {
+      action: 'add',
+      eventName: settings.eventName,
+      ...record
+    });
+    if (!sheetSync.sent && !redisClient && IS_VERCEL) {
+      return res.status(502).json({
+        error: 'Google Sheet mein save nahi ho paya. Kripya Web App URL aur permission (Anyone) check karein.'
+      });
+    }
+  }
+
+  // Save in Redis or local file as well (skip ephemeral /tmp write failure if Sheet succeeded)
+  if (redisClient || !sheetUrl) {
+    records.push(record);
+    await saveRecords(records);
   }
 
   res.status(201).json({
     ok: true,
     record,
-    srNo: records.length,
+    srNo: sheetSync?.data?.srNo || (records.length + (sheetUrl && !redisClient ? 1 : 0)),
     sheetSync
   });
 });
 
 app.put('/api/attendance/:id', async (req, res) => {
   const { id } = req.params;
-  const records = await getRecords();
+  const settings = await getSettings();
+  const sheetUrl = getActiveGoogleSheetUrl(settings);
+  const records = await getRecords(settings);
   const idx = records.findIndex(r => r.id === id);
   if (idx === -1) {
     return res.status(404).json({ error: 'Record not found.' });
@@ -578,19 +671,41 @@ app.put('/api/attendance/:id', async (req, res) => {
     records[idx].status = body.status;
   }
 
-  await saveRecords(records);
+  if (sheetUrl) {
+    await sheetPostAction(sheetUrl, {
+      action: 'update',
+      id,
+      name: records[idx].name,
+      domain: records[idx].domain,
+      status: records[idx].status
+    });
+  }
+  if (redisClient || !sheetUrl) {
+    await saveRecords(records);
+  }
   res.json({ ok: true, record: records[idx] });
 });
 
 app.delete('/api/attendance/:id', async (req, res) => {
   const { id } = req.params;
-  const records = await getRecords();
-  const next = records.filter(r => r.id !== id);
-  if (next.length === records.length) {
-    return res.status(404).json({ error: 'Record not found.' });
+  const settings = await getSettings();
+  const sheetUrl = getActiveGoogleSheetUrl(settings);
+  if (sheetUrl) {
+    const sheetRes = await sheetPostAction(sheetUrl, { action: 'delete', id });
+    if (!sheetRes.sent && !redisClient) {
+      return res.status(502).json({ error: 'Could not delete row from Google Sheet.' });
+    }
   }
-  await saveRecords(next);
-  res.json({ ok: true, remaining: next.length });
+  const records = await getRecords(settings);
+  if (redisClient || !sheetUrl) {
+    const next = records.filter(r => r.id !== id);
+    if (next.length === records.length && !sheetUrl) {
+      return res.status(404).json({ error: 'Record not found.' });
+    }
+    await saveRecords(next);
+    return res.json({ ok: true, remaining: next.length });
+  }
+  res.json({ ok: true, remaining: records.length });
 });
 
 app.delete('/api/attendance', async (req, res) => {
@@ -598,7 +713,14 @@ app.delete('/api/attendance', async (req, res) => {
   if (confirmHeader !== 'yes' && req.body?.confirm !== true) {
     return res.status(400).json({ error: 'Confirmation required to clear attendance sheet.' });
   }
-  await saveRecords([]);
+  const settings = await getSettings();
+  const sheetUrl = getActiveGoogleSheetUrl(settings);
+  if (sheetUrl) {
+    await sheetPostAction(sheetUrl, { action: 'clear' });
+  }
+  if (redisClient || !sheetUrl) {
+    await saveRecords([]);
+  }
   res.json({ ok: true, remaining: 0 });
 });
 
