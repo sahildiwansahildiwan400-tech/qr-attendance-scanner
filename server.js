@@ -33,6 +33,7 @@ if (REDIS_URL && REDIS_TOKEN) {
 }
 
 const DEFAULT_DOMAINS = [
+  'Data Analysis',
   'Web Development',
   'App Development',
   'AI / ML / Data Science',
